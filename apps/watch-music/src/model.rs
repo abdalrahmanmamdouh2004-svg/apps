@@ -29,6 +29,11 @@
 //!   `v` level                         volume set to level 0..=100
 //!   `k` lo hi                         seek to lo|hi<<8 thousandths of the song (double tap: -5 s / +5 s)
 //!   `l`                               save / unsave the song on the player (the heart); the phone answers `L`
+//!   `e` on                            speaker music: 1 = start it (three quick presses of the speaker button), 0 = stop it
+//! Phone -> watch, speaker music (the watch plays what the phone captures, 8 kHz mono IMA ADPCM):
+//!   `o` khz                           open the speaker (8)
+//!   `d` seq:u16le block               one ADPCM block (3-byte header, 122 code bytes = 244 samples)
+//!   `c`                               the phone stopped (or could not start): the speaker closes
 
 pub const MAX_TRACKS: usize = 50;
 pub const TEXT_BYTES: usize = 40;
@@ -568,9 +573,112 @@ pub fn volume_text(level: u8, buf: &mut [u8; 8]) -> &str {
     core::str::from_utf8(&buf[..p + 1]).unwrap_or("")
 }
 
+const IMA_STEPS: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+    107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+    876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
+    5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
+    27086, 29794, 32767,
+];
+const IMA_INDEX: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
+
+/// One IMA ADPCM block (the speaker stream; the same blocks as the SDK's adpcm.rs): predictor i16 LE, step index u8,
+/// then 4-bit codes, low nibble first. Writes little-endian 16-bit samples into `out` and returns the bytes written
+/// (4 per code byte), or 0 for a bad header or an `out` that is too short.
+pub fn ima_decode_block(block: &[u8], out: &mut [u8]) -> usize {
+    if block.len() < 3 || block[2] > 88 {
+        return 0;
+    }
+    let codes = &block[3..];
+    if out.len() < codes.len() * 4 {
+        return 0;
+    }
+    let mut predictor = i32::from(i16::from_le_bytes([block[0], block[1]]));
+    let mut index = i32::from(block[2]);
+    for (i, &byte) in codes.iter().enumerate() {
+        for half in 0..2 {
+            let code = if half == 0 { byte & 0xF } else { byte >> 4 };
+            let step = IMA_STEPS[index as usize];
+            let mut diff = step >> 3;
+            if code & 4 != 0 {
+                diff += step;
+            }
+            if code & 2 != 0 {
+                diff += step >> 1;
+            }
+            if code & 1 != 0 {
+                diff += step >> 2;
+            }
+            predictor = (predictor + if code & 8 != 0 { -diff } else { diff }).clamp(-32768, 32767);
+            index = (index + IMA_INDEX[(code & 7) as usize]).clamp(0, 88);
+            let at = 4 * i + 2 * half;
+            out[at..at + 2].copy_from_slice(&(predictor as i16).to_le_bytes());
+        }
+    }
+    codes.len() * 4
+}
+
+/// Counts presses that follow each other quickly: a press more than `gap` ms after the one before starts again at 1.
+#[derive(Clone, Copy)]
+pub struct MultiTap {
+    n: u8,
+    last: u32,
+}
+
+impl MultiTap {
+    pub const fn new() -> MultiTap {
+        MultiTap { n: 0, last: 0 }
+    }
+
+    /// A press at `now` (ms): how many quick presses in a row this is, counting it.
+    pub fn tap(&mut self, now: u32, gap: u32) -> u8 {
+        if self.n == 0 || now.wrapping_sub(self.last) > gap {
+            self.n = 1;
+        } else {
+            self.n = self.n.saturating_add(1);
+        }
+        self.last = now;
+        self.n
+    }
+
+    pub fn reset(&mut self) {
+        self.n = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ima_blocks_decode_like_the_sdks() {
+        // the SDK's shared vector: a 440 Hz sine at 16 kHz, the first block's first samples
+        let block: [u8; 19] = [0x00, 0x00, 0x00, 0x70, 0x77, 0x77, 0x77, 0x77, 0x80, 0x98, 0x98, 0x9a, 0xba, 0xba, 0xba, 0xaa, 0x89, 0x10, 0x42];
+        let want: [i16; 8] = [0, 11, 41, 104, 240, 533, 1164, 2521];
+        let mut out = [0u8; 64];
+        assert_eq!(ima_decode_block(&block, &mut out), 64);
+        for (k, w) in want.iter().enumerate() {
+            assert_eq!(i16::from_le_bytes([out[2 * k], out[2 * k + 1]]), *w);
+        }
+        assert_eq!(ima_decode_block(&[0, 0, 200, 1], &mut out), 0);
+    }
+
+    #[test]
+    fn three_quick_taps_count_three_and_slow_ones_do_not() {
+        let mut t = MultiTap::new();
+        assert_eq!(t.tap(1000, 500), 1);
+        assert_eq!(t.tap(1300, 500), 2);
+        assert_eq!(t.tap(1600, 500), 3);
+        t.reset();
+        assert_eq!(t.tap(2000, 500), 1);
+        assert_eq!(t.tap(2800, 500), 1, "too slow: starts again");
+        assert_eq!(t.tap(3100, 500), 2);
+        assert_eq!(t.tap(3400, 500), 3);
+        // the clock wraps
+        let mut w = MultiTap::new();
+        assert_eq!(w.tap(u32::MAX - 100, 500), 1);
+        assert_eq!(w.tap(100, 500), 2);
+    }
 
     fn entry(buf: &mut [u8], p: &mut usize, title: &str, artist: &str) {
         for s in [title, artist] {

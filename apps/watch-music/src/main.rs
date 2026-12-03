@@ -27,7 +27,7 @@ mod device {
     use crate::screens::{self, Kind, Screen};
     use cmf_wp2_app::lv::{Batch, FOCUSED, Lv, LvError, ROOT};
     use cmf_wp2_app::{Api, BUTTON, CROWN, LV, MESSAGE, MSG_MAX, PAUSE, RESUME};
-    use cmf_wp2_ui::haptic::{Motor, Pattern, TICK};
+    use cmf_wp2_ui::haptic::{DOUBLE, Motor, Pattern, TICK};
 
     cmf_wp2_app::entry!(main);
     cmf_wp2_app::app_icon!();
@@ -91,6 +91,64 @@ mod device {
     static mut PHOTO_WORK: photo::Work = photo::Work::new();
     /// The pixels of the real picture on show; an LVGL image draws them in place.
     static mut PHOTO_PX: [u16; photo::PIXELS] = [0; photo::PIXELS];
+
+    // ---- music on the watch's speaker ----
+    /// three presses of the speaker button, each no later than this after the one before
+    const SPK_TAP_GAP_MS: u32 = 500;
+    /// after the request the phone has this long to start (it may ask for a screen-capture permission)
+    const SPK_WAIT_MS: u32 = 25_000;
+    /// one ADPCM block of 122 code bytes decodes to this many bytes of 16-bit PCM (244 samples)
+    const SPK_BLOCK: usize = 488;
+    /// a block as it arrives: 3 header bytes and 122 code bytes
+    const SPK_COMP: usize = 125;
+    /// blocks kept (about 30 ms each, so about 1.5 s of sound) while the speaker's own queue is full; kept packed
+    const SPK_SLOTS: usize = 48;
+    /// the sound starts once this many blocks are here (about 1 s), and after it ran dry once this many: a slow
+    /// moment on the link is then not heard
+    const SPK_PRIME_FIRST: u8 = 32;
+    const SPK_PRIME_AGAIN: u8 = 24;
+    /// how soon the loop looks again while decoded sound waits for room in the speaker's queue
+    const SPK_PUMP_MS: u32 = 8;
+    /// the decoded sound; `audio_write` needs it to be a `static`
+    static mut SPK_RING: [[u8; SPK_COMP]; SPK_SLOTS] = [[0; SPK_COMP]; SPK_SLOTS];
+    static mut SPK_LEN: [u8; SPK_SLOTS] = [0; SPK_SLOTS];
+    /// the block being played, decoded
+    static mut SPK_PCM: [u8; SPK_BLOCK] = [0; SPK_BLOCK];
+
+    // The speaker through the loader's AUDIO record (docs/abi-1.4.md, "Audio"). The SDK this app is built with has no
+    // methods for it, so the records are sent here, the way the SDK's own `audio_*` methods do. The buffers are
+    // statics: the loader reads only inside the app block. Each returns the loader's answer (0 / bytes taken / <0).
+    const PTR: usize = core::mem::size_of::<usize>();
+    static mut SPK_REC: [u8; 6] = [0x18, 2, 0, 0, 1, 0];
+    static SPK_CLOSE: [u8; 5] = [0x18, 1, 0, 0, 3];
+    static mut SPK_WRITE: [u8; 9 + PTR] = [0; 9 + PTR];
+
+    fn audio_open(api: &Api, khz: u8) -> i32 {
+        let buf = unsafe { &mut *&raw mut SPK_REC };
+        buf[..5].copy_from_slice(&[0x18, 2, 0, 0, 1]);
+        buf[5] = khz;
+        (api.lv_submit)(buf.as_ptr(), buf.len())
+    }
+
+    fn audio_volume(api: &Api, percent: u8) -> i32 {
+        let buf = unsafe { &mut *&raw mut SPK_REC };
+        buf[..5].copy_from_slice(&[0x18, 2, 0, 0, 4]);
+        buf[5] = percent.min(100);
+        (api.lv_submit)(buf.as_ptr(), buf.len())
+    }
+
+    fn audio_close(api: &Api) -> i32 {
+        (api.lv_submit)(SPK_CLOSE.as_ptr(), SPK_CLOSE.len())
+    }
+
+    /// `pcm` (16-bit mono, an even length) must lie in a `static`. Returns the bytes taken, 0 when the queue is full.
+    fn audio_write(api: &Api, pcm: &[u8]) -> i32 {
+        let buf = unsafe { &mut *&raw mut SPK_WRITE };
+        buf[..5].copy_from_slice(&[0x18, (5 + PTR) as u8, 0, 0, 2]);
+        buf[5..5 + PTR].copy_from_slice(&(pcm.as_ptr() as usize).to_le_bytes());
+        buf[5 + PTR..].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
+        (api.lv_submit)(buf.as_ptr(), buf.len())
+    }
 
     fn after(now: u32, t: u32) -> bool {
         (now.wrapping_sub(t) as i32) >= 0
@@ -183,6 +241,22 @@ mod device {
         /// when its picture is asked for (0: not waiting to ask), and when a picture that has not come is asked for again
         thumb_ask_at: u32,
         thumb_retry_at: u32,
+        /// speaker music: 0 off, 1 asked (waiting for the phone), 2 playing
+        spk_state: u8,
+        /// while asked: when to give up waiting for the phone
+        spk_until: u32,
+        /// the oldest block in `SPK_RING`, how many are in it, and how many bytes of the oldest were taken already
+        spk_head: u8,
+        spk_count: u8,
+        spk_off: u16,
+        /// enough blocks came to start the sound
+        spk_primed: bool,
+        /// the sound started once already (after a dry spell it waits for fewer blocks)
+        spk_started: bool,
+        /// bytes in `SPK_PCM` (the block being played); `spk_off` of them are taken
+        spk_pcm: u16,
+        /// the quick presses of the speaker button
+        spk_taps: MultiTap,
         /// no cover picture (or pulse) until this time: the crown is turning the list (0: no hold)
         crown_hold_until: u32,
         /// when the pulse on show started, and when it is redrawn next
@@ -297,6 +371,135 @@ mod device {
 
         fn send(&self, data: &[u8]) {
             self.api.send(data);
+        }
+
+        // ---- music on the watch's speaker ----
+
+        /// Three quick presses of the speaker button: start the phone's music on the watch's speaker, or stop it.
+        fn spk_toggle(&mut self) {
+            if self.spk_state == 0 {
+                self.spk_state = 1;
+                self.spk_until = self.api.now().wrapping_add(SPK_WAIT_MS);
+                self.motor.play(DOUBLE);
+                self.send(&[b'e', 1]);
+            } else {
+                self.spk_stop(true);
+            }
+        }
+
+        /// Closes the speaker and forgets what waited for it; `tell`: the phone stops sending too.
+        fn spk_stop(&mut self, tell: bool) {
+            if self.spk_state == 2 {
+                let _ = audio_close(self.api);
+            }
+            let was = self.spk_state;
+            self.spk_state = 0;
+            self.spk_head = 0;
+            self.spk_count = 0;
+            self.spk_off = 0;
+            self.spk_primed = false;
+            self.spk_started = false;
+            self.spk_pcm = 0;
+            if tell {
+                self.send(&[b'e', 0]);
+            }
+            if was != 0 {
+                self.motor.play(TICK);
+            }
+        }
+
+        /// `o khz`: the phone is ready and the speaker opens.
+        fn spk_open(&mut self, msg: &[u8]) {
+            if self.spk_state == 0 {
+                // nobody here asked for it (an old request): tell the phone to stop
+                self.send(&[b'e', 0]);
+                return;
+            }
+            let khz = if msg.len() >= 2 { msg[1] } else { 8 };
+            if audio_open(self.api, khz) != 0 {
+                self.spk_stop(true);
+                return;
+            }
+            let _ = audio_volume(self.api, 100);
+            self.spk_state = 2;
+            self.spk_head = 0;
+            self.spk_count = 0;
+            self.spk_off = 0;
+            self.spk_primed = false;
+            self.spk_started = false;
+            self.spk_pcm = 0;
+        }
+
+        /// `d seq:u16 block`: one block of the stream goes into the ring, still packed.
+        fn spk_data(&mut self, msg: &[u8]) {
+            if self.spk_state != 2 || msg.len() < 7 || self.spk_count as usize >= SPK_SLOTS {
+                return;
+            }
+            let block = &msg[3..];
+            if block.len() > SPK_COMP {
+                return;
+            }
+            let slot = (self.spk_head as usize + self.spk_count as usize) % SPK_SLOTS;
+            let ring = unsafe { &mut *&raw mut SPK_RING };
+            let lens = unsafe { &mut *&raw mut SPK_LEN };
+            ring[slot][..block.len()].copy_from_slice(block);
+            lens[slot] = block.len() as u8;
+            self.spk_count += 1;
+        }
+
+        /// Gives the speaker the sound while its queue has room (called every turn of the loop): the next block is
+        /// decoded when the one before it is all taken. A dry ring waits for a fresh supply before it goes on.
+        fn spk_pump(&mut self) {
+            if self.spk_state != 2 {
+                return;
+            }
+            if !self.spk_primed {
+                let need = if self.spk_started { SPK_PRIME_AGAIN } else { SPK_PRIME_FIRST };
+                if self.spk_count < need {
+                    return;
+                }
+                self.spk_primed = true;
+                self.spk_started = true;
+            }
+            let ring = unsafe { &*&raw const SPK_RING };
+            let lens = unsafe { &*&raw const SPK_LEN };
+            let pcm = unsafe { &mut *&raw mut SPK_PCM };
+            loop {
+                if self.spk_off >= self.spk_pcm {
+                    if self.spk_count == 0 {
+                        self.spk_primed = false;
+                        return;
+                    }
+                    let h = self.spk_head as usize;
+                    let n = ima_decode_block(&ring[h][..lens[h] as usize], pcm);
+                    self.spk_head = ((h + 1) % SPK_SLOTS) as u8;
+                    self.spk_count -= 1;
+                    self.spk_off = 0;
+                    self.spk_pcm = n as u16;
+                    if n == 0 {
+                        continue;
+                    }
+                }
+                let off = self.spk_off as usize;
+                let len = self.spk_pcm as usize;
+                let n = audio_write(self.api, &pcm[off..len]);
+                if n < 0 {
+                    self.spk_stop(true);
+                    return;
+                }
+                let n = (n as usize) & !1;
+                if n == 0 {
+                    return; // the speaker's queue is full: try again shortly
+                }
+                self.spk_off = (off + n).min(len) as u16;
+            }
+        }
+
+        /// The phone did not start the stream in time: back to normal.
+        fn spk_watch(&mut self) {
+            if self.spk_state == 1 && after(self.api.now(), self.spk_until) {
+                self.spk_stop(true);
+            }
         }
 
         /// Tells the phone what the watch shows (count and version of its list, and the mode). The fifth byte marks
@@ -924,6 +1127,19 @@ mod device {
 
         fn phone(&mut self, msg: &[u8]) {
             if msg.is_empty() { return; }
+            // speaker music: `o` open, `d` a block of sound, `c` the phone stopped
+            if msg[0] == b'd' {
+                self.spk_data(msg);
+                return;
+            }
+            if msg[0] == b'o' {
+                self.spk_open(msg);
+                return;
+            }
+            if msg[0] == b'c' {
+                self.spk_stop(false);
+                return;
+            }
             // A piece of a cover picture. While pieces keep coming, the picture is not asked for again.
             // A piece of a block picture. thumb_tick draws it once all of it is here.
             if msg[0] == b'I' {
@@ -1188,8 +1404,16 @@ mod device {
                     let _ = self.flush();
                 }
             } else if h == self.s.vol.0 {
-                self.motor.play(TICK);
-                self.vol_toggle();
+                // Three quick presses start (or stop) the music on the watch's speaker. The first two presses toggle
+                // the crown volume as always (so it is back as it was); the third one does that instead.
+                let n = self.spk_taps.tap(self.api.now(), SPK_TAP_GAP_MS);
+                if n >= 3 {
+                    self.spk_taps.reset();
+                    self.spk_toggle();
+                } else {
+                    self.motor.play(TICK);
+                    self.vol_toggle();
+                }
             } else if h == self.s.play.0 {
                 self.motor.play(TICK);
                 self.m.pos = self.m.elapsed(self.since()).min(u16::MAX as u32) as u16;
@@ -1280,6 +1504,15 @@ mod device {
             pulse_start: 0,
             pulse_next: 0,
             thumb_retry_at: 0,
+            spk_state: 0,
+            spk_until: 0,
+            spk_head: 0,
+            spk_count: 0,
+            spk_off: 0,
+            spk_primed: false,
+            spk_started: false,
+            spk_pcm: 0,
+            spk_taps: MultiTap::new(),
         };
         // A new app instance starts from Home even if the loader reuses the process and static allocation.
         // Reset field-by-field: constructing a temporary Model here would put the full 50-track table
@@ -1311,6 +1544,8 @@ mod device {
                 }
             }
             app.motor.update();
+            app.spk_pump();
+            app.spk_watch();
             // wake for the motor, the next second of the song, the clock, the volume, or the next hello
             let mut wait = if app.heard { u32::MAX } else { app.next_hello.wrapping_sub(now).min(HELLO_MAX_MS) };
             if app.resume_at != 0 {
@@ -1327,6 +1562,12 @@ mod device {
             }
             if let Some(w) = app.vol_wait() {
                 wait = wait.min(w);
+            }
+            if app.spk_state == 2 && app.spk_count > 0 {
+                wait = wait.min(SPK_PUMP_MS);
+            }
+            if app.spk_state == 1 {
+                wait = wait.min(app.spk_until.wrapping_sub(now).min(1000));
             }
             if app.pending_focus_row >= 0 {
                 let elapsed = now.wrapping_sub(app.pending_focus_at);
@@ -1373,6 +1614,10 @@ mod device {
                     app.resume_request_pending = false;
                 }
                 RESUME => {
+                    // the speaker stopped with the pause, and the phone does not know: stop the stream
+                    if app.spk_state != 0 {
+                        app.spk_stop(true);
+                    }
                     app.paused = false;
                     app.tide_next = api.now();
                     app.glow.resume(api.now());
@@ -1401,6 +1646,7 @@ mod device {
                     while let Some(m) = api.recv(&mut msg) {
                         app.phone(m);
                     }
+                    app.spk_pump();
                     // any message counts as an answer, except while the start screen still waits for its catalog:
                     // the phone has to hear the hello that tells it the watch left Control media
                     if app.s.kind == Kind::Home && !app.got_catalog {
@@ -1411,6 +1657,9 @@ mod device {
             }
             app.commit_focus(false);
             app.thumb_tick();
+        }
+        if app.spk_state != 0 {
+            app.spk_stop(true);
         }
         app.motor.off();
         0

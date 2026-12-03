@@ -838,6 +838,8 @@ const TIDE_AMP: i32 = 80;
 static mut TIDE_IDX: [u8; RINGS] = [0; RINGS];
 static mut TIDE_POS: [(i16, i16); RINGS] = [(0, 0); RINGS];
 static mut TIDE_N: usize = 0;
+/// which half of the moving discs the next tide frame moves (they take turns: half the commands per frame)
+static mut TIDE_TURN: usize = 0;
 
 fn smooth(t: u32) -> u32 {
     t * t * (768 - 2 * t) / (256 * 256)
@@ -907,8 +909,9 @@ static mut TIDE_COL: [u16; RINGS] = [0; RINGS];
 /// how long the player waits in the dark for the song's colours before it lights up with what it has
 const GLOW_WAIT_MS: u32 = 700;
 /// the light coming up, and going down before another song's colour comes up
-const RISE_MS: u32 = 700;
-const FALL_MS: u32 = 220;
+// longer than before: the watch can only draw a few frames a second here, so a 220 ms fall was 2 or 3 frames (a jump)
+const RISE_MS: u32 = 800;
+const FALL_MS: u32 = 380;
 /// the tide grows to its full reach this long after the light first came up
 const SWELL_MS: u32 = 1_600;
 /// colours closer than this (strongest channel, of 255) change in place, without dimming
@@ -1003,7 +1006,9 @@ impl Glow {
                     self.light = Light::Falling(now, self.level);
                     return Ok(());
                 }
-                self.level = (now.wrapping_sub(since).min(RISE_MS) * 256 / RISE_MS).max(self.level.min(256));
+                // eased in time too (slow start, slow end), so the few frames that get drawn are evenly spaced in brightness
+                let lin = now.wrapping_sub(since).min(RISE_MS) * 256 / RISE_MS;
+                self.level = smooth(lin).max(self.level.min(256));
                 paint_glow(b, s, self.centre, self.level)?;
                 if self.level >= 256 {
                     self.light = Light::On;
@@ -1013,7 +1018,8 @@ impl Glow {
             }
             Light::Falling(since, from) => {
                 let gone = now.wrapping_sub(since).min(FALL_MS);
-                self.level = from * (FALL_MS - gone) / FALL_MS;
+                let left = (FALL_MS - gone) * 256 / FALL_MS;
+                self.level = from * smooth(left) / 256;
                 paint_glow(b, s, self.centre, self.level)?;
                 if self.level == 0 {
                     self.light = Light::Waiting(now.wrapping_add(GLOW_WAIT_MS));
@@ -1070,7 +1076,14 @@ pub fn tide(b: &mut Batch, s: &Screen, now: u32, reach: u32) -> Result<(), LvErr
     let (idx, pos, n) = unsafe { (&*(&raw const TIDE_IDX), &mut *(&raw mut TIDE_POS), *(&raw const TIDE_N)) };
     let (lx, ly) = tide_light(now);
     let (lx, ly) = (lx * reach as i32 / 256, ly * reach as i32 / 256);
+    // Each disc is moved every other frame, to where the light is NOW, so the frame is half as much to send and draw
+    // and more frames get through. Neighbouring discs differ by about a pixel at most, so the turns do not show.
+    let turn = unsafe { *(&raw const TIDE_TURN) };
+    unsafe { *(&raw mut TIDE_TURN) = turn ^ 1 };
     for k in 0..n {
+        if k & 1 != turn {
+            continue;
+        }
         let w = tide_weight(idx[k] as usize);
         let p = ((lx * w / 256) as i16, (ly * w / 256) as i16);
         if p != pos[k] {
