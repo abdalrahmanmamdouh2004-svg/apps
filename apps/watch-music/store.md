@@ -31,6 +31,6 @@ and paste the link in Podcasts. Use the show's or playlist's share link, not a l
   app provides your songs, podcasts, custom actions and the active media session, and carries every command back to
   your phone. [Download Watch Menu 2](https://github.com/abdalrahmanmamdouh2004-svg/watch-menu/releases/tag/1.2.0).
   Open it once and grant the notification access it asks for, so it can see what is playing.
-- The latest patched firmware batch (`fw-wp2.bin`, November 30, 2026 or newer) and the latest App Loader
+- The latest patched firmware batch (November 30, 2026 or newer) and the latest App Loader
   (November 30, 2026 or newer): [firmware and App Loader instructions](/firmware).
 - The watch connected to your phone through Watch Menu 2, over the same Bluetooth link as Nothing X.
